@@ -5,162 +5,25 @@ Opens a visible browser, fills in all items, then leaves it open for the user to
 """
 
 import argparse
-import csv
 import os
 import re
 import sys
 import time
-from io import StringIO
-from urllib.parse import urlsplit, urlunsplit
 
-from dotenv import load_dotenv, find_dotenv
+from dotenv import find_dotenv, load_dotenv
 from playwright.sync_api import Page, sync_playwright
 
 from extract_orders import extract_orders
-
-try:
-    import requests
-except ImportError:
-    requests = None  # type: ignore[assignment]
-
-
-# ---------------------------------------------------------------------------
-# Spreadsheet Menu loader
-# ---------------------------------------------------------------------------
-
-
-_MENU_KEY_RE = re.compile(r'^(\d+)([A-Za-z]?)$')
-
-
-def normalize_menu_key(key: str) -> str:
-    """Canonicalise a menu number so lookups are case-insensitive.
-
-    The website mixes cases for suffix letters (it lists ``"75a. Durum Kebab
-    Kylling & Bacon"`` while the spreadsheet says ``75A``), so compare
-    ``"75a"`` and ``"75A"`` as the same key.
-    """
-    key = key.strip()
-    m = _MENU_KEY_RE.match(key)
-    if m:
-        return m.group(1) + m.group(2).upper()
-    return key
-
-
-def _normalize_name(name: str) -> str:
-    """Strip number prefix, punctuation, and whitespace for fuzzy matching."""
-    name = re.sub(r'^\d+[A-Za-z]?\.\s*', '', name)       # "71. Durum Kebab" → "Durum Kebab"
-    name = re.sub(r'\s*[-–]\s*Nyhed!?$', '', name, flags=re.IGNORECASE)  # drop " - Nyhed!"
-    name = re.sub(r'[()]', '', name)                      # "Chili Burger (Hot)" → "Chili Burger Hot"
-    name = re.sub(r'\s+', ' ', name).strip().lower()
-    return name
-
-
-def _discover_sheet_gid(sheet_url: str, sheet_name: str) -> str | None:
-    """Resolve a Google Sheets tab name to its gid.
-
-    The gid is not available via the public CSV export, but it is embedded in
-    the editor page's bootstrap JSON.  This parser looks for the
-    ``[n,0,"<gid>",[{"1":[[0,0,"<name>"]]`` sequence that Google Sheets emits
-    for each worksheet.
-
-    Returns ``None`` if the sheet cannot be found (e.g. the spreadsheet is
-    private or the tab was renamed).
-    """
-    if requests is None:
-        return None
-
-    sheet_id = sheet_url.split("/d/")[1].split("/")[0]
-    try:
-        resp = requests.get(
-            f"https://docs.google.com/spreadsheets/d/{sheet_id}/",
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=15,
-        )
-        resp.raise_for_status()
-    except Exception:
-        return None
-
-    # The tab name and gid appear adjacent in the bootstrap data, with the
-    # JSON quotes backslash-escaped in the HTML source.
-    pattern = re.compile(
-        r'\[\d+,0,\\"(\d+)\\",\[\{\\"1\\":\[\[0,0,\\"' + re.escape(sheet_name) + r'\\"\]'
-    )
-    match = pattern.search(resp.text)
-    return match.group(1) if match else None
-
-
-def load_spreadsheet_menu(sheet_url: str | None = None) -> dict[str, dict]:
-    """Load the "Menu" sheet from the order spreadsheet.
-
-    Returns a dict keyed by the identifier used in the Bestilling sheet's
-    "Nr" column (just the number / code before the first `` - ``):
-
-        {
-          "86": {"name": "Kebab Sandwich", "fuldkorn_flag": False, "price": "70",
-                 "price_fuldkorn": "75"},
-          "71": {"name": "Durum Kebab",    "fuldkorn_flag": False, "price": "70"},
-          ...
-        }
-    """
-    if requests is None:
-        raise RuntimeError("The 'requests' package is required to load the spreadsheet menu.")
-
-    # Derive the spreadsheet ID from the ORDER_SHEET_URL.
-    if sheet_url is None:
-        load_dotenv(find_dotenv(usecwd=True))
-        sheet_url = os.getenv("ORDER_SHEET_URL", "")
-    sheet_id = sheet_url.split("/d/")[1].split("/")[0]
-
-    gid = os.getenv("MENU_SHEET_GID") or _discover_sheet_gid(sheet_url, "Menu")
-    if not gid:
-        raise RuntimeError(
-            "Could not determine the gid of the 'Menu' sheet. "
-            "Set MENU_SHEET_GID in .env or make sure the spreadsheet is public."
-        )
-
-    csv_url = (
-        f"https://docs.google.com/spreadsheets/d/{sheet_id}/export"
-        f"?format=csv&gid={gid}"
-    )
-
-    resp = requests.get(csv_url, timeout=15)
-    resp.raise_for_status()
-    csv_text = resp.content.decode("utf-8")
-
-    menu: dict[str, dict] = {}
-    reader = csv.reader(StringIO(csv_text))
-    rows = list(reader)
-
-    for row in rows:
-        if not row or len(row) < 5:
-            continue
-        nr = row[0].strip()
-        name = row[1].strip() if len(row) > 1 else ""
-        fuldkorn_raw = row[2].strip() if len(row) > 2 else ""
-        # Col D is the display name, col E is the price
-        price = row[4].strip() if len(row) > 4 else ""
-
-        if not nr or not name:
-            continue
-        # Skip the "0 / zero" placeholder row
-        if nr in ("0", "zero"):
-            continue
-        # Skip rows that look like variant lines (e.g. "129 (10 stk)")
-        if "(" in nr and nr[0].isdigit():
-            continue
-
-        fuldkorn_flag = fuldkorn_raw.upper() == "TRUE"
-        entry = {"name": name, "fuldkorn_flag": fuldkorn_flag, "price": price}
-
-        if nr not in menu:
-            # First entry for this key (always the non-Fuldkorn variant)
-            menu[nr] = entry
-        elif fuldkorn_flag and not menu[nr].get("fuldkorn_flag"):
-            # If the first entry wasn't Fuldkorn, store the Fuldkorn price
-            menu[nr]["price_fuldkorn"] = price
-
-    return menu
-
+from pizza_site import (
+    Control,
+    build_menu_index,
+    load_spreadsheet_menu,
+    match_modifications,
+    normalize_menu_key,
+    normalize_menu_url,
+    pick_variant,
+    resolve_order_target,
+)
 
 # ---------------------------------------------------------------------------
 # Login
@@ -207,31 +70,6 @@ def login(page: Page, email: str, password: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# URL helpers
-# ---------------------------------------------------------------------------
-
-
-def normalize_menu_url(pizza_url: str) -> str:
-    """
-    Turn the configured pizza URL into the actual menu page URL.
-
-    Users tend to paste either the site root, the real menu URL, or some other
-    ordering/landing page path copied from the browser. The automation only
-    works on the legacy menu page, so normalize everything to /menukort at the
-    site root.
-    """
-    parsed = urlsplit(pizza_url.strip())
-    base_path = parsed.path.rstrip("/")
-
-    if base_path.endswith("/menukort"):
-        menu_path = base_path
-    else:
-        menu_path = "/menukort"
-
-    return urlunsplit((parsed.scheme, parsed.netloc, menu_path, "", ""))
-
-
-# ---------------------------------------------------------------------------
 # Menu scraping
 # ---------------------------------------------------------------------------
 
@@ -240,78 +78,38 @@ def scrape_menu(page: Page) -> tuple[dict, dict, dict]:
     """
     Build lookup maps from the website menu page.
 
-    Returns ``(menu, item_id_index, name_index)`` where:
+    The DOM elements are read here; the indexing rules live in
+    :func:`pizza_site.build_menu_index` so that the browser flow and the
+    HTTP-only snippet generator resolve items identically.
 
-    * **menu** — keyed by the menu number / named-item identifier, with the
-      suffix letter canonicalised by :func:`normalize_menu_key`:
-      ``"9"``, ``"12A"``, ``"Børnepizza 5"``, ``"132"``
-    * **item_id_index** — keyed by the raw ``showItemDetails()`` argument
-      (e.g. ``"86"``).  Used as a fallback when a numeric key is not
-      found in *menu*.
-    * **name_index** — maps :func:`_normalize_name` → list of website
-      entries, for cross-referencing against the spreadsheet Menu sheet.
-
-    Each value is a dict:
-      {
-        "item_id":        str,   # argument to showItemDetails()
-        "select_prefix":  str,   # text prefix to match in <select> (or None)
-        "name":           str,   # raw full_name from the website
-      }
+    Returns ``(menu, item_id_index, name_index)`` as documented in
+    :func:`pizza_site.build_menu_index`.
     """
-    menu = {}
-    item_id_index = {}
-    name_index: dict[str, list[dict]] = {}
-    items = page.query_selector_all("li[onclick*='showItemDetails']")
-
-    for item in items:
+    entries = []
+    for item in page.query_selector_all("li[onclick*='showItemDetails']"):
         onclick = item.get_attribute("onclick") or ""
         m = re.search(r'showItemDetails\((\d+)\)', onclick)
         if not m:
             continue
-        item_id = m.group(1)
 
-        name_els = item.query_selector_all(".itemname")
-        names = [el.inner_text().strip() for el in name_els if el.inner_text().strip()]
+        names = [
+            el.inner_text().strip()
+            for el in item.query_selector_all(".itemname")
+            if el.inner_text().strip()
+        ]
         if not names:
             continue
-        full_name = names[-1]  # last .itemname is the actual pizza name
 
-        entry = {"item_id": item_id, "select_prefix": None, "name": full_name}
-
-        # Always index by the raw item_id as a fallback — this handles
-        # spreadsheets that use the internal item_id (e.g. "86") instead
-        # of the menu number (e.g. "76").  Kept in a separate dict to
-        # avoid collisions with menu numbers (e.g. item_id=4 is "Cocio"
-        # while menu number "4" is "Capricciosa").
-        item_id_index[item_id] = entry
-
-        # --- numbered items: "3. Pepperoni", "12A. Freyas Pizza", …
-        # Also match lowercase suffixes like "75a."
-        nm = re.match(r'^(\d+[A-Za-z]?)\.\s+', full_name)
-        if nm:
-            # Canonicalise the key so "75a" and "75A" resolve to the same item
-            menu[normalize_menu_key(nm.group(1))] = entry
-        else:
-            # --- named items without a number prefix (Børnepizza X, Pommes Frites, …)
-            menu[full_name] = entry
-
-        # --- name-based index for cross-referencing with the spreadsheet ---
-        norm = _normalize_name(full_name)
-        name_index.setdefault(norm, []).append(entry)
-
-        # Check description for numbered variants like "Valg: 131. Lille, 132. Stor"
         desc_el = item.query_selector(".itemdescription")
-        if desc_el:
-            desc = desc_el.inner_text()
-            for vm in re.finditer(r'(\d+)\.\s+(\S+)', desc):
-                variant_num = vm.group(1)
-                menu[normalize_menu_key(variant_num)] = {
-                    "item_id": item_id,
-                    "select_prefix": variant_num,  # match option text that starts with this
-                    "name": full_name,
-                }
+        entries.append(
+            {
+                "item_id": m.group(1),
+                "full_name": names[-1],  # last .itemname is the actual pizza name
+                "description": desc_el.inner_text() if desc_el else "",
+            }
+        )
 
-    return menu, item_id_index, name_index
+    return build_menu_index(entries)
 
 
 # ---------------------------------------------------------------------------
@@ -327,48 +125,22 @@ def select_variant(page: Page, select_prefix: str | None) -> None:
     showItemToppings() a second time and overwrite any checkboxes we already
     ticked.  Either way we wait for checkboxes to appear in #divToppings.
 
-    select_prefix matching:
-      - None          → pick the first option whose text starts with "alm" (normal size)
-      - "132"         → numbered variant: pick option whose text starts with "132"
-      - "Fuldkorn"    → named variant: startswith tried first, then case-insensitive
-                        contains (matches "Alm. Fuldkorn - 75.00")
+    The variant matching rules live in :func:`pizza_site.pick_variant`.
     """
     select = page.query_selector("#spacial_itm")
-    if not select:
-        # No size select — toppings load automatically from show_item_details.php
-        pass
-    else:
-        options = select.query_selector_all("option")
+    if select:
+        options = [
+            (opt.get_attribute("value"), opt.inner_text().strip())
+            for opt in select.query_selector_all("option")
+        ]
         if options:
-            if select_prefix is None:
-                target = next(
-                    (opt for opt in options
-                     if opt.inner_text().strip().lower().startswith("alm")),
-                    options[0]
-                )
-            else:
-                # Try startswith first (numeric variants like "132")
-                target = next(
-                    (opt for opt in options
-                     if opt.inner_text().strip().startswith(select_prefix)),
-                    None
-                )
-                # Fall back to case-insensitive contains (named variants like "Fuldkorn")
-                if target is None:
-                    target = next(
-                        (opt for opt in options
-                         if select_prefix.lower() in opt.inner_text().strip().lower()),
-                        None
-                    )
-                if target is None:
-                    print(f"    ⚠ variant '{select_prefix}' not found; using first option")
-                    target = options[0]
-
-            target_value = target.get_attribute("value")
+            value, _label, fell_back = pick_variant(options, select_prefix)
+            if fell_back:
+                print(f"    ⚠ variant '{select_prefix}' not found; using first option")
             current_value = select.evaluate("el => el.value")
-            if current_value != target_value:
+            if current_value != value:
                 # Only switch if needed — avoids a redundant showItemToppings call
-                select.select_option(value=target_value)
+                select.select_option(value=value)
 
     # Wait for toppings to finish loading (triggered either by show_item_details.php
     # inline script or by the select_option onchange above).
@@ -385,7 +157,7 @@ def apply_modifications(page: Page, mods_text: str) -> list[str]:
 
     Must be called AFTER select_variant(), since toppings are loaded
     dynamically via showItemToppings() when the variant select changes.
-    Operates via page.evaluate to avoid stale element handle issues.
+    The matching rules live in :func:`pizza_site.match_modifications`.
 
     Returns the list of requested modifications that had no matching
     checkbox (empty when everything was applied).
@@ -407,51 +179,49 @@ def apply_modifications(page: Page, mods_text: str) -> list[str]:
         print("    ⚠ no checkboxes appeared — skipping modifications")
         return mods
 
-    # Do matching and checking entirely in JS to avoid stale element handle issues
-    results = page.evaluate(
+    # Read the checkboxes (name + label) out of the modal, match in Python,
+    # then tick the winners by name — avoids stale element handles.
+    toppings = page.evaluate(
         """
-        (mods) => {
-            const results = [];
-            const checkboxes = document.querySelectorAll(
-                '#cboxLoadedContent input[type=checkbox]'
-            );
-            for (const cb of checkboxes) {
-                const labelText = cb
-                    .closest('label')
-                    ?.querySelector('.poptext')
-                    ?.innerText
-                    ?.trim() ?? '';
-                const labelLower = labelText.toLowerCase();
-                for (const mod of mods) {
-                    const words = mod.split(' ');
-                    if (words.every(w => labelLower.includes(w))) {
-                        if (!cb.checked) {
-                            cb.checked = true;
-                            cb.dispatchEvent(new Event('change', { bubbles: true }));
-                        }
-                        results.push({ mod, label: labelText, found: true });
-                        break;
-                    }
-                }
-            }
-            // Report unmatched mods
-            const matchedMods = new Set(results.map(r => r.mod));
-            for (const mod of mods) {
-                if (!matchedMods.has(mod)) results.push({ mod, label: null, found: false });
-            }
-            return results;
-        }
-        """,
+        () => Array.from(
+            document.querySelectorAll('#cboxLoadedContent input[type=checkbox]')
+        ).map(cb => ({
+            name: cb.name,
+            label: cb.closest('label')
+                ?.querySelector('.poptext')
+                ?.innerText
+                ?.trim() ?? '',
+        }))
+        """
+    )
+    matched, unmatched = match_modifications(
+        [Control(kind="checkbox", name=t["name"], value="on", label=t["label"]) for t in toppings],
         mods,
     )
 
-    unmatched = []
-    for r in results:
-        if r["found"]:
-            print(f"    ✓ modification: {r['label']!r}")
-        else:
-            print(f"    ⚠ no checkbox found for modification: {r['mod']!r}")
-            unmatched.append(r["mod"])
+    names = [name for _mod, _label, name in matched]
+    if names:
+        page.evaluate(
+            """
+            (names) => {
+                const wanted = new Set(names);
+                for (const cb of document.querySelectorAll(
+                    '#cboxLoadedContent input[type=checkbox]'
+                )) {
+                    if (wanted.has(cb.name) && !cb.checked) {
+                        cb.checked = true;
+                        cb.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                }
+            }
+            """,
+            names,
+        )
+
+    for _mod, label, _name in matched:
+        print(f"    ✓ modification: {label!r}")
+    for mod in unmatched:
+        print(f"    ⚠ no checkbox found for modification: {mod!r}")
     return unmatched
 
 
@@ -889,102 +659,6 @@ def open_working_menu_page(page: Page, pizza_url: str, allow_manual: bool = True
 # ---------------------------------------------------------------------------
 # Main ordering flow
 # ---------------------------------------------------------------------------
-
-
-def resolve_order_target(
-    order: dict,
-    menu: dict,
-    item_id_index: dict,
-    name_index: dict,
-    ss_by_key: dict,
-) -> tuple[dict | None, str | None, str | None]:
-    """Resolve an order row to a website menu entry and variant selector.
-
-    Returns ``(entry, select_prefix, reason)``.  When ``entry`` is ``None``,
-    ``reason`` explains why the order could not be resolved.
-
-    ``Nr`` formats handled:
-
-    * ``"9 - Rose"`` / ``"12A - Freyas Pizza"`` /
-      ``"Børnepizza 5 - Børnepizza 5"`` / ``"132 - Pommes Frites Stor"``
-    * ``"71 - Durum Kebab - Fuldkorn"`` (third segment overrides variant)
-    """
-    nr = order.get("Nr", "")
-    nr_parts = nr.split(" - ")
-    key = nr_parts[0].strip()
-    menu_key = normalize_menu_key(key)
-    nr_variant = nr_parts[2].strip() if len(nr_parts) > 2 else None
-    order_name = nr_parts[1].strip() if len(nr_parts) > 1 else ""
-
-    entry = None
-
-    # Website items whose name matches the name written in the order
-    order_name_matches = (
-        name_index.get(_normalize_name(order_name), []) if order_name else []
-    )
-
-    # Does the spreadsheet Menu know about this key?
-    ss_item = ss_by_key.get(menu_key)
-
-    if ss_item is not None:
-        # --- Spreadsheet-driven lookup: find the website item by
-        #     matching the canonical name from the Menu sheet ---
-        ss_name_norm = _normalize_name(ss_item["name"])
-        name_matches = name_index.get(ss_name_norm, [])
-        if len(name_matches) == 1:
-            entry = name_matches[0]
-        elif len(name_matches) > 1:
-            # Multiple matches — prefer the one whose menu number
-            # matches the spreadsheet key.
-            for candidate in name_matches:
-                if menu.get(menu_key) is candidate:
-                    entry = candidate
-                    break
-            if entry is None:
-                entry = name_matches[0]
-
-        # Fallback: if name matching didn't work, try direct menu lookup
-        # (handles variant numbers like "131" and spelling mismatches like
-        # "Nansy" vs "Nancy" on the website).  Deliberately NOT using
-        # item_id_index here — that would create false positives.
-        if entry is None:
-            entry = menu.get(menu_key)
-    else:
-        # --- Website-driven lookup (key not in spreadsheet Menu) ---
-        entry = menu.get(menu_key)
-        if entry is None and len(order_name_matches) == 1:
-            entry = order_name_matches[0]
-        if entry is None:
-            # Fall back to raw website item_id (some spreadsheets use the
-            # internal site ID instead of the menu number).
-            entry = item_id_index.get(key)
-
-    if entry is None:
-        if ss_item is not None:
-            return (
-                None,
-                None,
-                f"'{ss_item['name']}' (key {key!r}) is in the spreadsheet "
-                f"Menu but NOT on the website",
-            )
-        if len(order_name_matches) > 1:
-            candidates = ", ".join(e["name"] for e in order_name_matches)
-            return (
-                None,
-                None,
-                f"{key!r} ({order_name!r}) is ambiguous on the website: "
-                f"{candidates}",
-            )
-        return None, None, f"item {key!r} not found in menu"
-
-    select_prefix = nr_variant
-    if select_prefix is None and ss_item is not None:
-        if ss_item.get("fuldkorn_flag"):
-            select_prefix = "Fuldkorn"
-    if select_prefix is None:
-        select_prefix = entry["select_prefix"]
-
-    return entry, select_prefix, None
 
 
 def place_orders(orders: list[dict], pizza_url: str,

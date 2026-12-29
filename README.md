@@ -112,6 +112,21 @@ items to the cart in your own browser session:
 generate-snippet --output snippet.js
 ```
 
+It needs no browser: the menu page is server-rendered HTML and the item dialog
+is a plain AJAX endpoint, so the generator reads both with HTTP requests (see
+`pizza_site.py`). Only `place-orders` drives a real browser.
+
+The snippet is minified to a single line by default and is printed between
+`// ===== generate-snippet: BEGIN … =====` and `// ===== generate-snippet: END
+=====` banners, so everything between them can be copied straight into the
+console (the banners are JavaScript comments and do not need to be removed).
+Pass `--pretty` to get the readable, indented version with one comment per
+order:
+
+```bash
+generate-snippet --pretty
+```
+
 Paste the generated JavaScript into the DevTools console on
 `https://www.skalborgpizza.dk/menukort` with an empty cart. The snippet selects
 pickup, adds the resolved items (including variants and modifications), and
@@ -137,6 +152,7 @@ pizza/
 ├── extract_orders.py    # Spreadsheet extraction
 ├── place_orders.py      # Browser automation
 ├── generate_snippet.py  # Headless JS snippet generator
+├── pizza_site.py        # Menu/item parsing + HTTP client (shared, no browser)
 ├── pyproject.toml       # Project config and dependencies
 ├── .env                 # ORDER_SHEET_URL and PIZZA_PLACE (not committed)
 └── uv.lock              # Locked dependencies

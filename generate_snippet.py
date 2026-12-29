@@ -1,96 +1,37 @@
 #!/usr/bin/env python3
 """Generate a browser-side JavaScript snippet that recreates the order in a cart.
 
-The generated snippet uses the pizza site's own AJAX endpoints and runs in the
-user's browser, so no session cookie needs to be transferred from the headless
-generator browser.
+Resolving the orders needs no browser: the menu page is server-rendered and the
+item dialog is a plain AJAX endpoint, so this script reads both with HTTP
+requests (see :mod:`pizza_site`).  The generated snippet then uses the pizza
+site's own AJAX endpoints and runs in the user's browser, so no session cookie
+needs to be transferred from the generator.
 """
 
 import argparse
 import json
 import os
+import string
 import sys
-from contextlib import redirect_stdout
 from pathlib import Path
 from string import Template
 
 from dotenv import find_dotenv, load_dotenv
-from playwright.sync_api import Page, sync_playwright
 
 from extract_orders import extract_orders
-from place_orders import (
-    apply_modifications,
-    choose_pickup,
-    dismiss_cookie_banners,
+from pizza_site import (
+    ItemForm,
+    PizzaSite,
     load_spreadsheet_menu,
-    login,
+    match_modifications,
     normalize_menu_key,
-    open_working_menu_page,
+    parse_menu_html,
+    pick_variant,
     resolve_order_target,
-    scrape_menu,
-    select_variant,
-    wait_for_menu_ready,
 )
 
-ITEM_FORM_JS = """
-() => {
-    const form = document.querySelector('#formItmDetailPOPUP');
-    if (!form) return null;
-    const data = {};
-    for (const [key, value] of new FormData(form).entries()) {
-        data[key] = String(value);
-    }
-    return data;
-}
-"""
-
-CLOSE_MODAL_JS = """
-() => {
-    try {
-        if (typeof colorBoxClose === 'function') {
-            colorBoxClose();
-            return;
-        }
-    } catch (e) {}
-    try {
-        if (typeof $ !== 'undefined' && $.colorbox) $.colorbox.close();
-    } catch (e) {}
-}
-"""
-
-TOPPINGS_OVERRIDE_JS = """
-() => {
-    $.fx.off = true;
-    window._toppingXHR = null;
-    window._toppingsDone = false;
-    window.showItemToppings = function(proId, childProductId) {
-        if (window._toppingXHR) {
-            window._toppingXHR.abort();
-            window._toppingXHR = null;
-        }
-        window._toppingsDone = false;
-        const loader = '<div class="popupshow" style="margin:0 auto;text-align:center">'
-                     + '<img src="assets/images/loader/loader-2_food.gif" '
-                     + 'style="margin:0;height:200px"/></div>';
-        jQuery('#divToppings').html(loader);
-        colorboxResize(true);
-        window._toppingXHR = jQuery.post(
-            'view/combined-theme-1/includes/ajax/load_toppings.php',
-            { proId: proId, childProductId: childProductId },
-            function(data) {
-                window._toppingXHR = null;
-                window._toppingsDone = true;
-                jQuery('#divToppings').html(data);
-                colorboxResize(true);
-                calculateRuntimePrice();
-            }
-        ).fail(function() {
-            window._toppingXHR = null;
-            window._toppingsDone = true;
-        });
-    };
-}
-"""
+#: The <select> that picks the size / variant of an item.
+VARIANT_FIELD = "spacial_itm"
 
 SNIPPET_TEMPLATE = Template("""(async () => {
   const ajax = location.origin + '/view/combined-theme-1/includes/ajax/';
@@ -130,40 +71,206 @@ def _comment_safe(text: str) -> str:
     return " ".join(text.split())
 
 
-def render_snippet(items: list[tuple[str, dict]]) -> str:
-    """Render the browser-side snippet for ``(label, form_fields)`` pairs."""
-    entries = ",\n".join(
-        "    // "
-        + _comment_safe(label)
-        + "\n    "
-        + json.dumps(fields, ensure_ascii=False)
-        for label, fields in items
+_JS_IDENT_CHARS = set(string.ascii_letters + string.digits + "_$")
+
+
+def _js_tokens(source: str) -> list[tuple[str, str]]:
+    """Split ``source`` into ``(kind, text)`` tokens.
+
+    ``kind`` is ``"code"``, ``"string"``, ``"comment"`` or ``"space"``.  String
+    literals are kept verbatim so that minifying never touches their contents.
+    """
+    tokens: list[tuple[str, str]] = []
+    buf: list[str] = []
+
+    def flush_code() -> None:
+        if buf:
+            tokens.append(("code", "".join(buf)))
+            buf.clear()
+
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        if ch in "'\"`":
+            flush_code()
+            j = i + 1
+            while j < n:
+                if source[j] == "\\":
+                    j += 2
+                    continue
+                if source[j] == ch:
+                    j += 1
+                    break
+                j += 1
+            tokens.append(("string", source[i:j]))
+            i = j
+        elif source.startswith("//", i):
+            flush_code()
+            j = source.find("\n", i)
+            j = n if j == -1 else j
+            tokens.append(("comment", source[i:j]))
+            i = j
+        elif source.startswith("/*", i):
+            flush_code()
+            j = source.find("*/", i + 2)
+            j = n if j == -1 else j + 2
+            tokens.append(("comment", source[i:j]))
+            i = j
+        elif ch.isspace():
+            flush_code()
+            j = i
+            while j < n and source[j].isspace():
+                j += 1
+            tokens.append(("space", source[i:j]))
+            i = j
+        else:
+            buf.append(ch)
+            i += 1
+    flush_code()
+    return tokens
+
+
+def _js_needs_space(previous: str, following: str) -> bool:
+    """Whether two JS tokens would merge if written without a space."""
+    if not previous or not following:
+        return False
+    a, b = previous[-1], following[0]
+    if a in _JS_IDENT_CHARS and b in _JS_IDENT_CHARS:
+        return True
+    # "+ +" / "- -" must not become "++" / "--"
+    return a in "+-" and b == a
+
+
+def _minify_js(source: str) -> str:
+    """Strip comments and insignificant whitespace, yielding a single line."""
+    tokens = [t for t in _js_tokens(source) if t[0] != "comment"]
+    out: list[str] = []
+    for index, (kind, text) in enumerate(tokens):
+        if kind != "space":
+            out.append(text)
+            continue
+        previous = out[-1] if out else ""
+        following = next((t[1] for t in tokens[index + 1 :] if t[0] != "space"), "")
+        if _js_needs_space(previous, following):
+            out.append(" ")
+    return "".join(out).strip()
+
+
+#: Banners bracketing the snippet in the output.  They are JS comments, so a
+#: copy-paste that includes them still runs in the DevTools console.
+SNIPPET_BEGIN = "// ===== generate-snippet: BEGIN (paste into the DevTools console) ====="
+SNIPPET_END = "// ===== generate-snippet: END ====="
+
+
+def render_snippet(items: list[tuple[str, dict]], pretty: bool = False) -> str:
+    """Render the browser-side snippet for ``(label, form_fields)`` pairs.
+
+    The snippet is minified to a single line by default; pass ``pretty=True``
+    for the readable version with an item comment per order.
+    """
+    if pretty:
+        entries = ",\n".join(
+            "    // "
+            + _comment_safe(label)
+            + "\n    "
+            + json.dumps(fields, ensure_ascii=False)
+            for label, fields in items
+        )
+        body = SNIPPET_TEMPLATE.substitute(entries=entries)
+    else:
+        entries = ",".join(
+            json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+            for _label, fields in items
+        )
+        body = _minify_js(SNIPPET_TEMPLATE.substitute(entries=entries))
+
+    return f"{SNIPPET_BEGIN}\n{body}\n{SNIPPET_END}\n"
+
+
+def _form_fields(
+    form: ItemForm,
+    variant_value: str | None,
+    topping_fields: dict[str, str],
+) -> dict[str, str]:
+    """Build the fields the browser posts to ``process_cart.php``.
+
+    Mirrors ``new FormData(document.querySelector('#formItmDetailPOPUP'))``:
+    the form's controls in document order, with the toppings' checkboxes where
+    the ``#divToppings`` block sits and only checked checkboxes included.
+    """
+    fields: dict[str, str] = {}
+
+    for index, control in enumerate(form.controls):
+        if index == form.toppings_at:
+            fields.update(topping_fields)
+        if control.kind == "select" and control.name == VARIANT_FIELD and variant_value:
+            fields[control.name] = variant_value
+        elif control.kind in ("checkbox", "radio"):
+            if control.checked:
+                fields[control.name] = control.value
+        else:
+            fields[control.name] = control.value
+
+    if form.toppings_at >= len(form.controls):
+        fields.update(topping_fields)
+
+    return fields
+
+
+def _resolve_item(
+    site: PizzaSite,
+    item_id: str,
+    select_prefix: str | None,
+    mods_text: str,
+) -> tuple[dict[str, str], list[str], list[str]]:
+    """Resolve one order row into ``process_cart.php`` fields.
+
+    Returns ``(fields, warnings, unmatched_mods)``.  Raises when the item cannot
+    be resolved.
+    """
+    warnings: list[str] = []
+    form = site.item_form(item_id)
+
+    select = next(
+        (c for c in form.controls if c.kind == "select" and c.name == VARIANT_FIELD),
+        None,
     )
-    return SNIPPET_TEMPLATE.substitute(entries=entries) + "\n"
+    variant_value = None
+    if select is not None and select.options:
+        variant_value, label, fell_back = pick_variant(select.options, select_prefix)
+        if fell_back:
+            warnings.append(f"variant {select_prefix!r} not found; using {label!r}")
 
+    toppings, limit = site.toppings(item_id, variant_value or "0")
+    checkboxes = [c for c in toppings if c.kind in ("checkbox", "radio")]
 
-def _close_item_modal(page: Page) -> None:
-    page.evaluate(CLOSE_MODAL_JS)
-    try:
-        page.wait_for_selector("#cboxOverlay", state="hidden", timeout=3000)
-    except Exception:
-        pass
+    mods = [m.strip().lower() for m in mods_text.split(",") if m.strip()]
+    matched, unmatched = match_modifications(checkboxes, mods)
 
-
-def _open_item_form(page: Page, item_id: str) -> None:
-    page.evaluate(
-        """
-        () => {
-            const el = document.querySelector('#product_id');
-            if (el) el.value = '';
-        }
-        """
+    chosen = {name for _mod, _label, name in matched}
+    topping_fields = {
+        control.name: control.value
+        for control in toppings
+        if control.kind in ("checkbox", "radio") and control.name in chosen
+    }
+    # Non-checkbox controls in the toppings block are always submitted.
+    topping_fields.update(
+        {row.name: row.value for row in toppings if row.kind in ("field", "select")}
     )
-    page.click(f"li[onclick='showItemDetails({item_id})']", timeout=5000)
-    page.wait_for_function(
-        f"() => document.querySelector('#product_id')?.value === '{item_id}'",
-        timeout=10000,
-    )
+
+    for _mod, mod_label, _name in matched:
+        _log(f"    ✓ modification: {mod_label!r}")
+    if limit is not None and len(chosen) > limit:
+        warnings.append(f"{len(chosen)} toppings chosen but the site allows only {limit}")
+
+    fields = _form_fields(form, variant_value, topping_fields)
+
+    # Items without a size selector (e.g. burgers) simply have no spacial_itm.
+    for required in ("product_id", "qty_txtbox"):
+        if required not in fields:
+            raise RuntimeError(f"item form is missing required field {required!r}")
+
+    return fields, warnings, unmatched
 
 
 def generate_snippet(
@@ -171,125 +278,79 @@ def generate_snippet(
     pizza_url: str,
     email: str | None = None,
     password: str | None = None,
-    headless: bool = True,
     sheet_url: str | None = None,
+    pretty: bool = False,
 ) -> tuple[str, list[dict], list[str]]:
     """Resolve orders on the live menu and return a browser snippet.
 
     Returns ``(snippet, problems, warnings)``.  ``problems`` contains orders
     that could not be resolved; ``warnings`` contains modifications that had no
-    matching topping checkbox.
+    matching topping checkbox.  The snippet is minified unless ``pretty`` is
+    true.
     """
     manifest: list[tuple[str, dict]] = []
     problems: list[dict] = []
     warnings: list[str] = []
 
-    # Reuse the shared browser helpers, which are written for an interactive
-    # CLI and print progress to stdout.  Keep stdout clean for the snippet.
-    with redirect_stdout(sys.stderr):
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=headless,
-                args=["--disable-blink-features=AutomationControlled"],
+    site = PizzaSite(pizza_url)
+
+    if email and password:
+        _log("Logging in…")
+        site.login(email, password)
+        _log("✓ Logged in successfully")
+
+    menu_html = site.menu_html()  # also selects pickup for the session
+
+    try:
+        ss_menu = load_spreadsheet_menu(sheet_url)
+        _log(f"✓ Spreadsheet Menu loaded: {len(ss_menu)} items")
+    except Exception as e:
+        _log(f"⚠ Could not load spreadsheet Menu: {e}")
+        ss_menu = {}
+
+    menu, item_id_index, name_index = parse_menu_html(menu_html)
+    _log(
+        f"✓ Website menu scraped: {len(menu)} entries "
+        f"(+ {len(item_id_index)} by item_id, "
+        f"{len(name_index)} by name)"
+    )
+
+    ss_by_key = {normalize_menu_key(k): v for k, v in ss_menu.items()}
+
+    for idx, order in enumerate(orders, 1):
+        navn = order.get("Navn", "?")
+        nr = order.get("Nr", "")
+        mods = order.get("Tilbehør") or ""
+        label = f"{navn}: {nr}" + (f" [{mods}]" if mods else "")
+        _log(f"[{idx}/{len(orders)}] {label}")
+
+        entry, select_prefix, reason = resolve_order_target(
+            order, menu, item_id_index, name_index, ss_by_key
+        )
+        if entry is None:
+            reason = reason or "item not found in menu"
+            _log(f"    ✗ {reason}")
+            problems.append({"navn": navn, "nr": nr, "reason": reason})
+            continue
+
+        try:
+            fields, item_warnings, unmatched = _resolve_item(
+                site, entry["item_id"], select_prefix, mods
             )
-            context = browser.new_context(
-                viewport={"width": 1440, "height": 960},
-                user_agent=(
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
-                ),
-                locale="da-DK",
-            )
-            try:
-                page = context.new_page()
-                page.add_init_script(
-                    """
-                    Object.defineProperty(navigator, 'webdriver', {
-                        get: () => undefined,
-                    });
-                    """
+            manifest.append((label, fields))
+            variant = f" spacial_itm={fields[VARIANT_FIELD]}" if VARIANT_FIELD in fields else ""
+            _log(f"    ✓ captured form: product_id={fields['product_id']}{variant}")
+            warnings.extend(f"{navn}: {warning} ({nr})" for warning in item_warnings)
+            if unmatched:
+                warnings.append(
+                    f"{navn}: no topping found for "
+                    f"{', '.join(repr(m) for m in unmatched)} ({nr})"
                 )
+        except Exception as e:
+            _log(f"    ✗ FAILED: {e}")
+            problems.append({"navn": navn, "nr": nr, "reason": str(e)})
 
-                if email and password:
-                    login(page, email, password)
-
-                open_working_menu_page(page, pizza_url, allow_manual=False)
-                dismiss_cookie_banners(page)
-                wait_for_menu_ready(page)
-                page.evaluate("$.fx.off = true;")
-                choose_pickup(page)
-                dismiss_cookie_banners(page)
-                wait_for_menu_ready(page)
-                page.evaluate(TOPPINGS_OVERRIDE_JS)
-
-                try:
-                    ss_menu = load_spreadsheet_menu(sheet_url)
-                    _log(f"✓ Spreadsheet Menu loaded: {len(ss_menu)} items")
-                except Exception as e:
-                    _log(f"⚠ Could not load spreadsheet Menu: {e}")
-                    ss_menu = {}
-
-                menu, item_id_index, name_index = scrape_menu(page)
-                _log(
-                    f"✓ Website menu scraped: {len(menu)} entries "
-                    f"(+ {len(item_id_index)} by item_id, "
-                    f"{len(name_index)} by name)"
-                )
-
-                ss_by_key = {normalize_menu_key(k): v for k, v in ss_menu.items()}
-
-                for idx, order in enumerate(orders, 1):
-                    navn = order.get("Navn", "?")
-                    nr = order.get("Nr", "")
-                    mods = order.get("Tilbehør") or ""
-                    label = f"{navn}: {nr}" + (f" [{mods}]" if mods else "")
-                    _log(f"[{idx}/{len(orders)}] {label}")
-
-                    entry, select_prefix, reason = resolve_order_target(
-                        order, menu, item_id_index, name_index, ss_by_key
-                    )
-                    if entry is None:
-                        reason = reason or "item not found in menu"
-                        _log(f"    ✗ {reason}")
-                        problems.append({"navn": navn, "nr": nr, "reason": reason})
-                        continue
-
-                    item_id = entry["item_id"]
-                    try:
-                        _open_item_form(page, item_id)
-                        select_variant(page, select_prefix)
-                        unmatched = apply_modifications(page, mods)
-
-                        fields = page.evaluate(ITEM_FORM_JS)
-                        if not fields:
-                            raise RuntimeError("item form did not contain any fields")
-                        for required in ("product_id", "spacial_itm", "qty_txtbox"):
-                            if required not in fields:
-                                raise RuntimeError(
-                                    f"item form is missing required field {required!r}"
-                                )
-
-                        manifest.append((label, fields))
-                        _log(
-                            "    ✓ captured form: "
-                            f"product_id={fields['product_id']} "
-                            f"spacial_itm={fields['spacial_itm']}"
-                        )
-                        if unmatched:
-                            warnings.append(
-                                f"{navn}: no topping found for "
-                                f"{', '.join(repr(m) for m in unmatched)} ({nr})"
-                            )
-                    except Exception as e:
-                        _log(f"    ✗ FAILED: {e}")
-                        problems.append({"navn": navn, "nr": nr, "reason": str(e)})
-                    finally:
-                        _close_item_modal(page)
-            finally:
-                context.close()
-                browser.close()
-
-    return render_snippet(manifest), problems, warnings
+    return render_snippet(manifest, pretty=pretty), problems, warnings
 
 
 def main() -> None:
@@ -310,9 +371,10 @@ def main() -> None:
         help="Write snippet to this file instead of stdout",
     )
     parser.add_argument(
-        "--headed",
+        "--pretty",
         action="store_true",
-        help="Show the browser window while resolving items",
+        help="Emit the readable, indented snippet (with one comment per order) "
+        "instead of the minified single line",
     )
 
     args = parser.parse_args()
@@ -340,14 +402,15 @@ def main() -> None:
         pizza_url,
         email=email,
         password=password,
-        headless=not args.headed,
         sheet_url=args.sheet_url,
+        pretty=args.pretty,
     )
 
     if args.output:
         Path(args.output).write_text(snippet, encoding="utf-8")
         print(f"✓ Snippet written to {args.output}", file=sys.stderr)
     else:
+        print()
         print(snippet, end="")
 
     if problems:

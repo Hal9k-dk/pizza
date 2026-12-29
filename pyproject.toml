@@ -63,4 +63,4 @@ ignore = []
 "__init__.py" = ["F401"]
 
 [tool.setuptools]
-py-modules = ["extract_orders", "place_orders", "generate_snippet"]
+py-modules = ["extract_orders", "place_orders", "generate_snippet", "pizza_site"]
