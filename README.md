@@ -102,6 +102,22 @@ When both email and password are provided, the script logs in on
 (or only one is), login is skipped entirely and the script works as
 it always has.
 
+### Generate a browser snippet
+
+`generate-snippet` is a headless alternative to `place-orders`. It resolves the
+orders against the live menu and prints a JavaScript snippet that adds the same
+items to the cart in your own browser session:
+
+```bash
+generate-snippet --output snippet.js
+```
+
+Paste the generated JavaScript into the DevTools console on
+`https://www.skalborgpizza.dk/menukort` with an empty cart. The snippet selects
+pickup, adds the resolved items (including variants and modifications), and
+reloads the page so you can review and submit the order. No session cookies are
+transferred between the generator and your browser.
+
 ## Spreadsheet format
 
 The script expects a sheet with a header row containing at least these columns:
@@ -118,9 +134,10 @@ The script expects a sheet with a header row containing at least these columns:
 
 ```
 pizza/
-├── extract_orders.py   # Spreadsheet extraction
-├── place_orders.py     # Browser automation
-├── pyproject.toml      # Project config and dependencies
-├── .env                # ORDER_SHEET_URL and PIZZA_PLACE (not committed)
-└── uv.lock             # Locked dependencies
+├── extract_orders.py    # Spreadsheet extraction
+├── place_orders.py      # Browser automation
+├── generate_snippet.py  # Headless JS snippet generator
+├── pyproject.toml       # Project config and dependencies
+├── .env                 # ORDER_SHEET_URL and PIZZA_PLACE (not committed)
+└── uv.lock              # Locked dependencies
 ```

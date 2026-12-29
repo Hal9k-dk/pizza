@@ -47,6 +47,7 @@ Issues = "https://github.com/yourusername/pizza/issues"
 [project.scripts]
 extract-orders = "extract_orders:main"
 place-orders = "place_orders:main"
+generate-snippet = "generate_snippet:main"
 
 [tool.black]
 line-length = 100
@@ -62,4 +63,4 @@ ignore = []
 "__init__.py" = ["F401"]
 
 [tool.setuptools]
-py-modules = ["extract_orders", "place_orders"]
+py-modules = ["extract_orders", "place_orders", "generate_snippet"]

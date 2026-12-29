@@ -802,14 +802,26 @@ def prompt_manual_site_ready(page: Page) -> None:
         raise RuntimeError("Browser page was closed before the real menu page became available")
 
 
-def open_working_menu_page(page: Page, pizza_url: str) -> None:
+def open_working_menu_page(page: Page, pizza_url: str, allow_manual: bool = True) -> None:
     """
     Open the pizza site robustly.
 
     The configured URL may land on a front page/interstitial first, and the real
     ordering UI may only become available after a delay/reload or after manually
     navigating to /menukort.
+
+    When ``allow_manual`` is false, a stubborn verification page raises instead
+    of waiting for interactive input.
     """
+    def handle_verification() -> None:
+        if allow_manual:
+            prompt_manual_site_ready(page)
+        else:
+            raise RuntimeError(
+                "The site is still showing its verification page; "
+                "retry with --headed to complete it manually"
+            )
+
     menu_url = normalize_menu_url(pizza_url)
     candidates = []
     for url in [pizza_url.strip(), menu_url]:
@@ -841,7 +853,7 @@ def open_working_menu_page(page: Page, pizza_url: str) -> None:
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         dismiss_cookie_banners(page)
         if not wait_for_real_site(page):
-            prompt_manual_site_ready(page)
+            handle_verification()
         dismiss_cookie_banners(page)
 
         for _ in range(3):
@@ -859,7 +871,7 @@ def open_working_menu_page(page: Page, pizza_url: str) -> None:
                 page.goto(menu_url, wait_until="domcontentloaded", timeout=60000)
                 dismiss_cookie_banners(page)
                 if not wait_for_real_site(page, timeout_ms=30000):
-                    prompt_manual_site_ready(page)
+                    handle_verification()
                 dismiss_cookie_banners(page)
             else:
                 time.sleep(2)
@@ -877,6 +889,103 @@ def open_working_menu_page(page: Page, pizza_url: str) -> None:
 # ---------------------------------------------------------------------------
 # Main ordering flow
 # ---------------------------------------------------------------------------
+
+
+def resolve_order_target(
+    order: dict,
+    menu: dict,
+    item_id_index: dict,
+    name_index: dict,
+    ss_by_key: dict,
+) -> tuple[dict | None, str | None, str | None]:
+    """Resolve an order row to a website menu entry and variant selector.
+
+    Returns ``(entry, select_prefix, reason)``.  When ``entry`` is ``None``,
+    ``reason`` explains why the order could not be resolved.
+
+    ``Nr`` formats handled:
+
+    * ``"9 - Rose"`` / ``"12A - Freyas Pizza"`` /
+      ``"Børnepizza 5 - Børnepizza 5"`` / ``"132 - Pommes Frites Stor"``
+    * ``"71 - Durum Kebab - Fuldkorn"`` (third segment overrides variant)
+    """
+    nr = order.get("Nr", "")
+    nr_parts = nr.split(" - ")
+    key = nr_parts[0].strip()
+    menu_key = normalize_menu_key(key)
+    nr_variant = nr_parts[2].strip() if len(nr_parts) > 2 else None
+    order_name = nr_parts[1].strip() if len(nr_parts) > 1 else ""
+
+    entry = None
+
+    # Website items whose name matches the name written in the order
+    order_name_matches = (
+        name_index.get(_normalize_name(order_name), []) if order_name else []
+    )
+
+    # Does the spreadsheet Menu know about this key?
+    ss_item = ss_by_key.get(menu_key)
+
+    if ss_item is not None:
+        # --- Spreadsheet-driven lookup: find the website item by
+        #     matching the canonical name from the Menu sheet ---
+        ss_name_norm = _normalize_name(ss_item["name"])
+        name_matches = name_index.get(ss_name_norm, [])
+        if len(name_matches) == 1:
+            entry = name_matches[0]
+        elif len(name_matches) > 1:
+            # Multiple matches — prefer the one whose menu number
+            # matches the spreadsheet key.
+            for candidate in name_matches:
+                if menu.get(menu_key) is candidate:
+                    entry = candidate
+                    break
+            if entry is None:
+                entry = name_matches[0]
+
+        # Fallback: if name matching didn't work, try direct menu lookup
+        # (handles variant numbers like "131" and spelling mismatches like
+        # "Nansy" vs "Nancy" on the website).  Deliberately NOT using
+        # item_id_index here — that would create false positives.
+        if entry is None:
+            entry = menu.get(menu_key)
+    else:
+        # --- Website-driven lookup (key not in spreadsheet Menu) ---
+        entry = menu.get(menu_key)
+        if entry is None and len(order_name_matches) == 1:
+            entry = order_name_matches[0]
+        if entry is None:
+            # Fall back to raw website item_id (some spreadsheets use the
+            # internal site ID instead of the menu number).
+            entry = item_id_index.get(key)
+
+    if entry is None:
+        if ss_item is not None:
+            return (
+                None,
+                None,
+                f"'{ss_item['name']}' (key {key!r}) is in the spreadsheet "
+                f"Menu but NOT on the website",
+            )
+        if len(order_name_matches) > 1:
+            candidates = ", ".join(e["name"] for e in order_name_matches)
+            return (
+                None,
+                None,
+                f"{key!r} ({order_name!r}) is ambiguous on the website: "
+                f"{candidates}",
+            )
+        return None, None, f"item {key!r} not found in menu"
+
+    select_prefix = nr_variant
+    if select_prefix is None and ss_item is not None:
+        if ss_item.get("fuldkorn_flag"):
+            select_prefix = "Fuldkorn"
+    if select_prefix is None:
+        select_prefix = entry["select_prefix"]
+
+    return entry, select_prefix, None
+
 
 def place_orders(orders: list[dict], pizza_url: str,
                  email: str | None = None, password: str | None = None) -> int:
@@ -1010,86 +1119,14 @@ def place_orders(orders: list[dict], pizza_url: str,
                 print(f"    modifications: {mods}")
 
             # --- Resolve the item ----------------------------------------
-            # Nr format: "9 - Rose", "12A - Freyas Pizza",
-            #            "Børnepizza 5 - Børnepizza 5", "132 - Pommes Frites Stor"
-            # Fuldkorn format: "71 - Durum Kebab - Fuldkorn"
-            #   → key="71", select_prefix overridden to "Fuldkorn"
-            nr_parts = nr.split(" - ")
-            key = nr_parts[0].strip()  # "9", "12A", "Børnepizza 5", "132"
-            menu_key = normalize_menu_key(key)
-            # A third segment (e.g. "Fuldkorn") overrides the menu's select_prefix
-            nr_variant = nr_parts[2].strip() if len(nr_parts) > 2 else None
-            # The item name as written in the order (e.g. "Durum Kebab Kylling
-            # & Bacon") — used to find items the Menu sheet doesn't know about.
-            order_name = nr_parts[1].strip() if len(nr_parts) > 1 else ""
-
-            entry = None
-
-            # Website items whose name matches the name written in the order
-            order_name_matches = (
-                name_index.get(_normalize_name(order_name), []) if order_name else []
+            entry, select_prefix, reason = resolve_order_target(
+                order, menu, item_id_index, name_index, ss_by_key
             )
-
-            # Does the spreadsheet Menu know about this key?
-            ss_item = ss_by_key.get(menu_key)
-
-            if ss_item is not None:
-                # --- Spreadsheet-driven lookup: find the website item by
-                #     matching the canonical name from the Menu sheet ---
-                ss_name_norm = _normalize_name(ss_item["name"])
-                name_matches = name_index.get(ss_name_norm, [])
-                if len(name_matches) == 1:
-                    entry = name_matches[0]
-                elif len(name_matches) > 1:
-                    # Multiple matches — prefer the one whose menu number
-                    # matches the spreadsheet key.
-                    for candidate in name_matches:
-                        if menu.get(menu_key) is candidate:
-                            entry = candidate
-                            break
-                    if entry is None:
-                        entry = name_matches[0]
-
-                # Fallback: if name matching didn't work, try direct menu
-                # lookup (handles variant numbers like "131" and spelling
-                # mismatches like "Nansy" vs "Nancy" on the website).
-                # Deliberately NOT using item_id_index here — that would
-                # create false positives (e.g. "86" → item_id=86 → "Stærk
-                # Durum" which is a different item than "Kebab Sandwich").
-                if entry is None:
-                    entry = menu.get(menu_key)
-            else:
-                # --- Website-driven lookup (key not in spreadsheet Menu) ---
-                entry = menu.get(menu_key)
-                if entry is None and len(order_name_matches) == 1:
-                    # The Menu sheet doesn't list this key at all, so go by the
-                    # name written in the order (matches by normalised item
-                    # name, e.g. "75A - Durum Kebab Kylling & Bacon").
-                    entry = order_name_matches[0]
-                if entry is None:
-                    # Fall back to raw website item_id (some spreadsheets
-                    # use the internal site ID instead of the menu number).
-                    entry = item_id_index.get(key)
-
             if entry is None:
-                if ss_item is not None:
-                    skip(f"'{ss_item['name']}' (key {key!r}) is in the spreadsheet "
-                         f"Menu but NOT on the website")
-                elif len(order_name_matches) > 1:
-                    candidates = ", ".join(e["name"] for e in order_name_matches)
-                    skip(f"{key!r} ({order_name!r}) is ambiguous on the website: "
-                         f"{candidates}")
-                else:
-                    skip(f"item {key!r} not found in menu")
+                skip(reason or "item not found in menu")
                 continue
 
-            item_id       = entry["item_id"]
-            select_prefix = nr_variant
-            if select_prefix is None and ss_item is not None:
-                if ss_item.get("fuldkorn_flag"):
-                    select_prefix = "Fuldkorn"
-            if select_prefix is None:
-                select_prefix = entry["select_prefix"]
+            item_id = entry["item_id"]
 
             # --- Open item detail modal ------------------------------------
             item_start = time.monotonic()
